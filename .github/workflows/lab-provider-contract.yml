@@ -1,0 +1,36 @@
+name: LAB provider contract
+
+on:
+  push:
+    branches: [main, feature/provider-runner-contract-2026-12-12]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  provider-contract:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Provider contract tests
+        run: python3 -m unittest discover -s RUNNER -p 'test_*.py' -v
+      - name: Fixture smoke test
+        run: python3 RUNNER/runner.py --fixture --run-dir "$RUNNER_TEMP/lab-fixture-smoke"
+      - name: Provider subprocess smoke test
+        run: python3 RUNNER/runner.py --provider RUNNER/example_provider.py --run-dir "$RUNNER_TEMP/lab-provider-smoke"
+      - name: Assert provider result is not verified and cannot write canonical state
+        run: |
+          python3 - "$RUNNER_TEMP/lab-provider-smoke" <<'PY'
+          import json, pathlib, sys
+          root = pathlib.Path(sys.argv[1])
+          manifest = json.loads((root / "manifest.json").read_text())
+          verification = [json.loads(x) for x in (root / "verification.jsonl").read_text().splitlines()]
+          assert manifest["canonical_writeback"] is False
+          assert all(row["status"] != "VERIFIED_SOLUTION" for row in verification)
+          assert all(row["verified_solution"] is False for row in verification)
+          PY
