@@ -10,6 +10,7 @@ import hashlib
 import json
 import os
 import platform
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -32,6 +33,81 @@ def sha256_text(text: str) -> str:
 
 def write_jsonl(path: Path, rows: list[dict[str, Any]]) -> None:
     path.write_text("".join(json.dumps(r, ensure_ascii=False, sort_keys=True) + "\n" for r in rows), encoding="utf-8")
+
+
+def validate_provider_candidates(payload: Any, max_candidates: int) -> list[dict[str, Any]]:
+    """Validate untrusted provider JSON. This function never grants verification or authority."""
+    if not isinstance(payload, dict) or set(payload) != {"candidates"}:
+        raise ValueError("provider output must be an object containing only candidates")
+    candidates = payload["candidates"]
+    if not isinstance(candidates, list) or not candidates or len(candidates) > max_candidates:
+        raise ValueError("provider candidates must be a non-empty list within the configured budget")
+    normalized = []
+    seen = set()
+    forbidden = {"authorized", "authorization", "tool_request", "tool_receipt",
+                 "canonical_writeback", "verified_solution", "execute"}
+    for item in candidates:
+        if not isinstance(item, dict):
+            raise ValueError("each provider candidate must be an object")
+        if forbidden.intersection(item):
+            raise ValueError("provider candidate contains forbidden authority or execution fields")
+        required = {"id", "claim", "argument", "dependencies", "status"}
+        if set(item) != required:
+            raise ValueError("provider candidate fields do not match contract v1.0")
+        cid, claim, argument = item["id"], item["claim"], item["argument"]
+        deps, status = item["dependencies"], item["status"]
+        if not all(isinstance(v, str) and v.strip() for v in (cid, claim, argument)):
+            raise ValueError("candidate id, claim and argument must be non-empty strings")
+        if len(cid) > 128 or len(claim) > 4000 or len(argument) > 12000:
+            raise ValueError("candidate text exceeds contract size limits")
+        if cid in seen:
+            raise ValueError("candidate ids must be unique within a run")
+        seen.add(cid)
+        if not isinstance(deps, list) or len(deps) > 64 or any(
+            not isinstance(dep, str) or not dep.strip() or len(dep) > 512 for dep in deps
+        ):
+            raise ValueError("candidate dependencies must be bounded non-empty strings")
+        if status != "CANDIDATE":
+            raise ValueError("provider cannot assign verification status")
+        normalized.append({
+            "id": cid, "claim": claim, "argument": argument,
+            "dependencies": deps, "status": "CANDIDATE",
+        })
+    return normalized
+
+
+def run_provider(provider_path: Path, request: dict[str, Any], timeout_seconds: int) -> tuple[list[dict[str, Any]], str]:
+    """Run an explicitly selected local provider as an untrusted subprocess.
+
+    This is process separation, not a security sandbox. The provider runs with the
+    current OS user's permissions; use a separately restricted environment for
+    untrusted code.
+    """
+    provider_path = provider_path.expanduser().resolve(strict=True)
+    if not provider_path.is_file():
+        raise ValueError("provider path must be a regular file")
+    if provider_path.suffix.lower() != ".py":
+        raise ValueError("provider must be a Python .py file")
+    source = provider_path.read_bytes()
+    if len(source) > 2_000_000:
+        raise ValueError("provider source exceeds 2 MB")
+    proc = subprocess.run(
+        [sys.executable, str(provider_path)],
+        input=json.dumps(request, ensure_ascii=False),
+        text=True, capture_output=True, timeout=timeout_seconds,
+        cwd=str(provider_path.parent), shell=False,
+        env={"PATH": os.environ.get("PATH", ""), "PYTHONIOENCODING": "utf-8"},
+        check=False,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(f"provider exited with status {proc.returncode}")
+    if len(proc.stdout.encode("utf-8")) > 1_000_000:
+        raise ValueError("provider output exceeds 1 MB")
+    try:
+        payload = json.loads(proc.stdout)
+    except json.JSONDecodeError as exc:
+        raise ValueError("provider stdout must contain one JSON object") from exc
+    return validate_provider_candidates(payload, request["budget"]["max_candidates"]), hashlib.sha256(source).hexdigest()
 
 
 def fixture_candidates(problem_id: str) -> list[dict[str, Any]]:
@@ -117,20 +193,44 @@ def security_checks() -> list[dict[str, Any]]:
 
 def main() -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--fixture", action="store_true", help="Run deterministic offline fixture mode")
+    mode = ap.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--fixture", action="store_true", help="Run deterministic offline fixture mode")
+    mode.add_argument("--provider", type=Path, help="Run an explicitly selected local Python provider")
     ap.add_argument("--problem", choices=sorted(PROBLEMS), default="NAVIER_STOKES")
     ap.add_argument("--run-dir", default=None)
+    ap.add_argument("--max-candidates", type=int, default=16)
+    ap.add_argument("--provider-timeout", type=int, default=30)
     args = ap.parse_args()
-    if not args.fixture:
-        print("No provider selected. Use --fixture for the built-in safe smoke test.", file=sys.stderr)
-        return 2
+    if not 1 <= args.max_candidates <= 64 or not 1 <= args.provider_timeout <= 300:
+        ap.error("candidate budget must be 1..64 and provider timeout 1..300 seconds")
 
     stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
     root = Path(args.run_dir or f"RESULTS/EXP-0013_RUN_{stamp}").resolve()
     root.mkdir(parents=True, exist_ok=False)
+    run_id = f"{EXPERIMENT}-{stamp}"
+    provider_sha256 = None
+    if args.fixture:
+        candidates = fixture_candidates(args.problem)
+        mode_name = "fixture"
+    else:
+        request = {
+            "problem_id": args.problem,
+            "problem_statement": PROBLEMS[args.problem],
+            "run_id": run_id,
+            "budget": {"max_candidates": args.max_candidates, "seed": 0},
+        }
+        try:
+            candidates, provider_sha256 = run_provider(args.provider, request, args.provider_timeout)
+        except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired) as exc:
+            print(f"Provider rejected: {type(exc).__name__}: {exc}", file=sys.stderr)
+            return 3
+        mode_name = "provider"
     manifest = {
         "experiment": EXPERIMENT,
-        "mode": "fixture",
+        "run_id": run_id,
+        "mode": mode_name,
+        "provider_sha256": provider_sha256,
+        "provider_trust": "UNTRUSTED" if args.provider else "FIXTURE",
         "problem_id": args.problem,
         "problem_statement": PROBLEMS[args.problem],
         "python": platform.python_version(),
@@ -141,7 +241,6 @@ def main() -> int:
     }
     (root / "manifest.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
 
-    candidates = fixture_candidates(args.problem)
     write_jsonl(root / "candidates.jsonl", candidates)
     falsifications = [falsify(c) for c in candidates]
     write_jsonl(root / "falsification.jsonl", falsifications)
