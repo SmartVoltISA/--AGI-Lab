@@ -2,7 +2,7 @@ name: LAB provider contract
 
 on:
   push:
-    branches: [main, feature/provider-runner-contract-2026-12-12]
+    branches: [main, feature/provider-runner-contract-2026-12-12, integration/provider-runner-contract-2026-12-12]
   pull_request:
     branches: [main]
 
