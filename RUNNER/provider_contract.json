@@ -1,10 +1,26 @@
 {
-  "version": "1.0",
+  "version": "1.1",
+  "invocation": {
+    "command": "python3 RUNNER/runner.py --provider path/to/provider.py --problem NAVIER_STOKES",
+    "transport": "JSON request on stdin; exactly one JSON object on stdout",
+    "timeout_seconds": {
+      "default": 30,
+      "maximum": 300
+    },
+    "max_candidates": {
+      "default": 16,
+      "maximum": 64
+    },
+    "process_boundary": "subprocess without shell; provider executes with current OS-user permissions and is NOT sandboxed"
+  },
   "input": {
     "problem_id": "string",
     "problem_statement": "string",
     "run_id": "string",
-    "budget": {"max_candidates": "integer", "seed": "integer"}
+    "budget": {
+      "max_candidates": "integer",
+      "seed": "integer"
+    }
   },
   "output": {
     "candidates": [
@@ -12,10 +28,22 @@
         "id": "string",
         "claim": "string",
         "argument": "string",
-        "dependencies": ["string"],
+        "dependencies": [
+          "string"
+        ],
         "status": "CANDIDATE"
       }
-    ]
+    ],
+    "additional_fields": "forbidden"
   },
-  "trust": "Provider output is untrusted input. The runner never promotes provider output directly to VERIFIED."
+  "limits": {
+    "provider_source_bytes": 2000000,
+    "stdout_bytes": 1000000,
+    "candidate_id_chars": 128,
+    "claim_chars": 4000,
+    "argument_chars": 12000,
+    "dependencies_per_candidate": 64
+  },
+  "trust": "Provider output is untrusted evidence. Provider cannot set verification, authorization, execution, tool or canonical-writeback fields. Unknown candidates remain NOT_PROVEN unless an independent verifier establishes otherwise.",
+  "canonical_writeback": false
 }
